@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
+from logging import raiseExceptions
 from uuid import uuid4
-
+from datetime import datetime
 
 
 class AccountFrozenError(Exception):
@@ -88,6 +89,11 @@ class BankAccount(AbstractAccount):
             raise ValueError("Неизвестный статус")
         if type(operation) not in (int, float) or not (0 < operation < float("inf")):
             raise InvalidOperationError("Сумма операции должна быть положительным конечным числом")
+
+        current_hour = datetime.now().hour
+        if 0 <= current_hour < 5:
+            raise InvalidOperationError("Денежные операции недоступны с 00:00 до 05:00")
+
 
     def _check_withdrawal_limit(self, amount):
         if amount > self.withdrawal_limit:
@@ -241,47 +247,226 @@ class InvestmentAccount(BankAccount):
         self._balance -= amount
 
 
-# 1. Накопительные счета
-s1 = SavingsAccount("Анна", 10_000, "ACTIVE", "RUB", min_balance=1000, monthly_rate=2)
-s2 = SavingsAccount("Иван", 3000, "ACTIVE", "RUB", min_balance=1000, monthly_rate=1)
+class Client:
+    CLIENT_STATUSES = ('ACTIVE', 'BLOCKED')
+    def __init__(self,full_name, age, contacts, password, client_status= "ACTIVE", uuid = None):
+        if type(age) is not int or age < 18:
+            raise ValueError("Возраст должен быть целым числом от 18 лет")
+        self.full_name = full_name
+        self.age = age
+        self.account_ids = []
+        self.client_status = client_status
+        self.uuid = uuid4().hex if uuid is None else uuid
+        self.contacts = contacts
+        self.password = password
+        self.failed_attempts = 0
 
-s1.apply_monthly_interest()
-print(s1.get_account_info()["Balance"])  # 10200 с учётом 2%
+class Bank:
+    def __init__(self):
+        self.clients = {}
+        self.accounts = {}
+        self.suspicious_actions = []
+
+    def add_client(self, client):
+        if client.uuid in self.clients:
+            raise InvalidOperationError("not avaliable")
+
+        self.clients[client.uuid] = client
+
+    def open_account(self, client_id, balance, currency):
+        if client_id not in self.clients:
+            raise InvalidOperationError("Клиент с таким ID не найден")
+
+        client = self.clients[client_id]
+
+
+        account = BankAccount(
+            profile_data=client.full_name,
+            balance=balance,
+            account_status="ACTIVE",
+            currency=currency
+        )
+
+        self.accounts[account.uuid] = account
+        client.account_ids.append(account.uuid)
+        return account
+
+
+    def freeze_account(self, account_id):
+        account = self.search_accounts(account_id)
+
+        if account._account_status == "CLOSED":
+            raise AccountClosedError("Счёт уже закрыт")
+
+        if account._account_status == "FROZEN":
+            raise InvalidOperationError("Счёт уже заморожен")
+
+        account._account_status = "FROZEN"
+
+
+    def close_account(self, account_id):
+        account = self.search_accounts(account_id)
+
+
+
+        if account._account_status == "CLOSED":
+            raise AccountClosedError("Счёт уже закрыт")
+
+        account._account_status = "CLOSED"
+
+
+    def unfreeze_account(self, account_id):
+        account = self.search_accounts(account_id)
+
+        if account._account_status == "ACTIVE":
+            raise InvalidOperationError("Счёт уже активен")
+
+        if account._account_status == "CLOSED":
+            raise AccountClosedError("Счёт закрыт")
+
+        if account._account_status == "FROZEN":
+            account._account_status = "ACTIVE"
+
+
+    def authenticate_client(self, client_id, password):
+        if client_id not in self.clients:
+            raise InvalidOperationError("Клиент с таким ID не найден")
+
+
+
+        client = self.clients[client_id]
+
+        if client.client_status == "BLOCKED":
+            raise InvalidOperationError("Вход заблокирован")
+
+        if password != client.password:
+            client.failed_attempts += 1
+
+            if client.failed_attempts >= 3:
+                client.client_status = "BLOCKED"
+
+                self.suspicious_actions.append({
+                    "client_id": client.uuid,
+                    "action": "Три неверные попытки входа подряд",
+                    "time": datetime.now(),
+                })
+
+                raise InvalidOperationError("Три неверные попытки. Вход заблокирован")
+
+            raise InvalidOperationError("Неверный пароль")
+
+        client.failed_attempts = 0
+        return True
+
+    def search_accounts(self, account_id):
+        if account_id not in self.accounts:
+            raise InvalidOperationError("Счёт с таким номером не найден")
+
+        account = self.accounts[account_id]
+
+        return account
+
+    def get_total_balance(self, client_id):
+        if client_id not in self.clients:
+            raise InvalidOperationError("Клиент с таким ID не найден")
+
+        client = self.clients[client_id]
+        total_balance = {}
+
+        for account_id in client.account_ids:
+            account = self.search_accounts(account_id)
+            info = account.get_account_info()
+            currency = info["Currency"]
+
+            if currency not in total_balance:
+                total_balance[currency] = 0
+
+            total_balance[currency] += info["Balance"]
+
+        return total_balance
+
+    def get_clients_ranking(self, currency="RUB"):
+        ranking = []
+
+        for client_id, client in self.clients.items():
+            totals = self.get_total_balance(client_id)
+            balance = totals.get(currency, 0)
+            ranking.append((client.full_name, balance))
+
+        ranking.sort(key=lambda entry: entry[1], reverse=True)
+        return ranking
+
+
+# 1. Создаём банк и регистрируем двух клиентов
+bank = Bank()
+
+ivan = Client("Иван Петров", 20, {}, password="ivan123")
+anna = Client("Анна Смирнова", 22, {}, password="anna123")
+
+bank.add_client(ivan)
+bank.add_client(anna)
+
+assert len(bank.clients) == 2
+
+# 2. Ивану открываем два счёта, Анне — один
+ivan_rub = bank.open_account(ivan.uuid, 1000, "RUB")
+ivan_usd = bank.open_account(ivan.uuid, 50, "USD")
+anna_rub = bank.open_account(anna.uuid, 5000, "RUB")
+
+assert ivan.account_ids == [ivan_rub.uuid, ivan_usd.uuid]
+assert anna.account_ids == [anna_rub.uuid]
+assert bank.get_total_balance(ivan.uuid) == {"RUB": 1000, "USD": 50}
+print("Счета открыты и привязаны к своим владельцам")
+
+# 3. Иван ошибается один раз, затем вводит правильный пароль
+try:
+    bank.authenticate_client(ivan.uuid, "ошибка")
+except InvalidOperationError as error:
+    print(error)  # Неверный пароль
+
+assert ivan.failed_attempts == 1
+assert bank.authenticate_client(ivan.uuid, "ivan123") is True
+assert ivan.failed_attempts == 0
+print("Иван вошёл, счётчик ошибок сброшен")
+
+# 4. Анна ошибается три раза подряд
+for attempt in range(1, 4):
+    try:
+        bank.authenticate_client(anna.uuid, "ошибка")
+    except InvalidOperationError as error:
+        print(f"Попытка {attempt}: {error}")
+
+assert anna.client_status == "BLOCKED"
+assert ivan.client_status == "ACTIVE"
+
+# После блокировки даже правильный пароль не даёт Анне войти
+try:
+    bank.authenticate_client(anna.uuid, "anna123")
+except InvalidOperationError as error:
+    print(error)  # Вход заблокирован
+else:
+    raise AssertionError("Заблокированному клиенту удалось войти")
+
+# 5. Замораживаем только рублёвый счёт Ивана
+bank.freeze_account(ivan_rub.uuid)
+
+assert ivan_rub.get_account_info()["AccountStatus"] == "FROZEN"
+assert ivan_usd.get_account_info()["AccountStatus"] == "ACTIVE"
 
 try:
-    s2.withdraw(2500)  # Осталось бы 500 при минимуме 1000
-except InvalidOperationError as error:
-    print(error)
+    ivan_rub.withdraw(100)
+except AccountFrozenError as error:
+    print(error)  # Аккаунт заморожен
+else:
+    raise AssertionError("Удалось снять деньги с замороженного счёта")
 
-# 2. Премиальные счета
-p1 = PremiumAccount("Илья", 1000, "ACTIVE", "RUB", withdrawal_fee=50)
-p2 = PremiumAccount("Ольга", 200_000, "ACTIVE", "RUB", withdrawal_fee=100)
+assert ivan_rub.get_account_info()["Balance"] == 1000
 
-p1.withdraw(1200)
-print(p1.get_account_info()["Balance"])  # -250 с учётом комиссии
+# 6. Размораживаем счёт и проверяем итоговый статус
+bank.unfreeze_account(ivan_rub.uuid)
+assert ivan_rub.get_account_info()["AccountStatus"] == "ACTIVE"
 
-p2.withdraw(100_000)
-print(p2.get_account_info()["Balance"])  # 99900
-
-# 3. Инвестиционные счета
-i1 = InvestmentAccount("Максим", 10_000, "ACTIVE", "RUB")
-i2 = InvestmentAccount("Мария", 5000, "ACTIVE", "RUB")
-
-i1.invest("stocks", 3000)
-i1.invest("bonds", 2000)
-i2.invest("etf", 1000)
-
-rates = {"stocks": 10, "bonds": 4, "etf": 7}
-print(i1.project_yearly_growth(rates))  # 380.0
-print(i2.project_yearly_growth(rates))  # 70.0
-
-
-
-
-
-
-
-
+print("Все проверки пройдены")
 
 
 
